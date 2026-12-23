@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'xmas-dream-offline-v1';
+const CACHE = 'xmas-dream-offline-v3';
 const hasSimd = (() => {
   try {
     return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]));
@@ -46,18 +46,46 @@ self.addEventListener('activate', event => {
   })());
 });
 
+async function fetchWithTimeout(req, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(new Request(req, { cache: 'no-cache' }), { signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 self.addEventListener('fetch', event => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  const isDoc = req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('/index.html') || url.pathname.endsWith('/manifest.webmanifest');
+
+  if (isDoc) {
+    // Network-first with fast timeout: online gets latest immediately, offline/weak signal falls back to cache
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      const cacheKey = req.mode === 'navigate' ? './index.html' : req;
+      try {
+        const res = await fetchWithTimeout(req, 2500);
+        if (res && res.ok) {
+          cache.put(cacheKey, res.clone());
+          return res;
+        }
+      } catch {}
+      const cached = await cache.match(cacheKey, { ignoreSearch: true });
+      if (cached) return cached;
+      return (await cache.match('./index.html')) || new Response('Offline', { status: 503 });
+    })());
+    return;
+  }
+
+  // Cache-first for heavy static assets (MediaPipe WASM/model & icons)
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    if (req.mode === 'navigate') {
-      const cached = await cache.match('./index.html', { ignoreSearch: true });
-      if (cached) return cached;
-    }
     const hit = await cache.match(req, { ignoreSearch: true });
     if (hit) return hit;
     try {
@@ -65,8 +93,7 @@ self.addEventListener('fetch', event => {
       if (res && res.ok) cache.put(req, res.clone());
       return res;
     } catch {
-      const fallback = await cache.match('./index.html');
-      return fallback || new Response('Offline', { status: 503 });
+      return new Response('Offline', { status: 503 });
     }
   })());
 });
